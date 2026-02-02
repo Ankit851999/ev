@@ -1,6 +1,38 @@
 EV IoT Telemetry & Analytics Platform
 A high-performance, distributed IoT backbone built with NestJS, Citus (Distributed PostgreSQL), Redpanda (Kafka), and Redis. This system is designed to handle high-velocity telemetry data from electric vehicles and charging meters, providing sub-millisecond real-time status lookups and sharded historical analytics.
 
+
+🧠 System Design Architecture & Decisions
+This project serves as a technical demonstration of a High-Availability, Scalable Telemetry Engine. Below are the core design patterns used to solve high-scale IoT challenges.
+
+1. Distributed Data Layer (Citus & Sharding Strategy)
+Standard PostgreSQL fails at scale due to single-node CPU and I/O limits. I utilized Citus to transform PostgreSQL into a distributed database.
+Sharding Strategy: I implemented a composite shard key (vehicle_id + date).
+The Problem: Sharding by vehicle_id alone can create "hot shards" if certain vehicles are more active.
+The Solution: Adding the date to the shard key allows Citus to spread the load across workers over time while keeping a single vehicle's daily data co-located for ultra-fast 24h aggregates.
+Columnar Compression: Historical tables use Columnar Storage. This is a strategic choice for IoT data which is mostly read-heavy for analytics. It provides:
+Up to 10x compression on disk.
+Significant I/O reduction by only reading the specific columns (e.g., soc, kwh) required for the query.
+
+2. Message Broker & Pressure Management (Redpanda/Kafka)
+To prevent the API from crashing during telemetry spikes (e.g., thousands of vehicles reporting at once), I implemented an Event-Driven Architecture.
+Decoupling: The API acts only as a producer, pushing to Redpanda. This ensures a 202 Accepted response to the IoT device in sub-5ms, regardless of database load.
+Consumer Backpressure: The NestJS consumer handles the database writes. If the database slows down, the consumer slows down its polling, allowing Redpanda to act as a massive buffer, ensuring zero data loss.
+
+3. Real-Time vs. Analytical State (CQRS & Redis)
+I applied the Command Query Responsibility Segregation (CQRS) principle to handle two different data speeds:
+The "Hot" Path (Redis): Latest vehicle status is cached in Redis with a 24h TTL. This avoids expensive ORDER BY ts DESC queries on the main DB for "What is the car doing right now?" questions.
+The "Cold" Path (Citus Replicas): Aggregates and trends (e.g., "Average SoC over 24h") are queried from a Read-only Replica. This ensures that heavy analytical queries do not lock tables or compete for resources with the "Hot" ingestion path.
+
+4. High-Performance Indexing
+While Columnar storage is great for scans, I added a specialized B-Tree index on the heap tables:
+
+SQL
+CREATE INDEX idx_vehicle_stream_performance ON vehicle_stream (vehicle_id, ts DESC);
+
+This index is "Sort-Optimized." By indexing ts in DESC order, the database engine can perform a Backward Index Scan, instantly retrieving the most recent data points for the analytics engine without scanning the entire shard.
+
+
 🚀 Key Features
 Asynchronous Ingestion: Telemetry is accepted via REST, validated, and immediately queued into Redpanda (Kafka) for reliable processing.
 
