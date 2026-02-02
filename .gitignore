@@ -1,0 +1,11 @@
+# Dependencies
+node_modules/
+dist/
+artifacts/
+
+
+
+# Docker & Logs
+*.log
+npm-debug.log*
+.DS_Store

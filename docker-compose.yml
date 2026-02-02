@@ -1,0 +1,128 @@
+services:
+
+  api:
+      build:
+        context: ./backend        # Look inside the backend folder
+        dockerfile: Dockerfile    # Use the Dockerfile located there
+      container_name: nestjs-iot-api
+      ports:
+        - "3000:3000"
+      depends_on:
+        citus-coordinator:
+          condition: service_healthy
+        redpanda:
+          condition: service_started
+        redis:
+          condition: service_started
+      env_file:
+        - .env  # This pulls the root .env into the container
+      environment:
+        - KAFKA_BROKER=redpanda:29092
+        - DB_WRITE_HOST=citus-coordinator
+        - DB_READ_HOST=citus-coordinator-replica
+        - REDIS_HOST=redis
+        - REDIS_PORT=6379
+        - DB_USER=app
+        - DB_PASSWORD=app
+        - DB_NAME=appdb
+  redpanda:
+    image: redpandadata/redpanda:v23.3.6
+    platform: linux/amd64
+    container_name: redpanda
+    command: ["redpanda", "start", "--overprovisioned", "--smp 1", "--memory 1G", "--reserve-memory 0M", "--node-id 0", "--check=false", "--kafka-addr INTERNAL://0.0.0.0:29092,EXTERNAL://0.0.0.0:9092", "--advertise-kafka-addr INTERNAL://redpanda:29092,EXTERNAL://localhost:9092"]
+    ports: ["9092:9092"]
+
+  redis:
+    image: redis:7-alpine
+    platform: linux/amd64
+    container_name: redis
+    ports: ["6379:6379"]
+
+  citus-coordinator:
+    image: citusdata/citus:13.0
+    platform: linux/amd64
+    container_name: citus-coordinator
+    environment: &pg_env
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: app
+      POSTGRES_DB: appdb
+      PG_REP_USER: rep_user
+      PG_REP_PASSWORD: rep_password
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - ./initdb:/docker-entrypoint-initdb.d
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "app", "-d", "appdb"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  citus-worker-1:
+    image: citusdata/citus:13.0
+    platform: linux/amd64
+    container_name: citus-worker-1
+    environment: *pg_env
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "app", "-d", "appdb"]
+      interval: 5s
+
+  citus-worker-2:
+    image: citusdata/citus:13.0
+    platform: linux/amd64
+    container_name: citus-worker-2
+    environment: *pg_env
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "app", "-d", "appdb"]
+      interval: 5s
+
+  citus-coordinator-replica:
+    image: citusdata/citus:13.0
+    platform: linux/amd64
+    container_name: citus-coordinator-replica
+    depends_on:
+      citus-coordinator:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c", "rm -rf /var/lib/postgresql/data/* && until PGPASSWORD=rep_password pg_basebackup -h citus-coordinator -p 5432 -U rep_user -D /var/lib/postgresql/data -R -P; do sleep 2; done; exec docker-entrypoint.sh postgres -c hot_standby=on"]
+    ports: ["5433:5432"]
+
+  citus-worker-1-replica:
+    image: citusdata/citus:13.0
+    platform: linux/amd64
+    container_name: citus-worker-1-replica
+    depends_on:
+      citus-worker-1:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c", "rm -rf /var/lib/postgresql/data/* && until PGPASSWORD=rep_password pg_basebackup -h citus-worker-1 -p 5432 -U rep_user -D /var/lib/postgresql/data -R -P; do sleep 2; done; exec docker-entrypoint.sh postgres -c hot_standby=on"]
+    ports: ["5434:5432"]
+
+  citus-worker-2-replica:
+    image: citusdata/citus:13.0
+    platform: linux/amd64
+    container_name: citus-worker-2-replica
+    depends_on:
+      citus-worker-2:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c", "rm -rf /var/lib/postgresql/data/* && until PGPASSWORD=rep_password pg_basebackup -h citus-worker-2 -p 5432 -U rep_user -D /var/lib/postgresql/data -R -P; do sleep 2; done; exec docker-entrypoint.sh postgres -c hot_standby=on"]
+    ports: ["5435:5432"]
+
+  citus-provisioner:
+    image: postgres:17-alpine
+    platform: linux/amd64
+    container_name: citus-provisioner
+    depends_on:
+      citus-coordinator:
+        condition: service_healthy
+      citus-worker-1:
+        condition: service_healthy
+      citus-worker-2:
+        condition: service_healthy
+    entrypoint: /bin/sh
+    command: >
+      -c "sleep 5;
+          psql -h citus-coordinator -U app -d appdb -c \"SELECT citus_set_coordinator_host('citus-coordinator');\";
+          psql -h citus-coordinator -U app -d appdb -c \"SELECT * FROM citus_add_node('citus-worker-1', 5432);\";
+          psql -h citus-coordinator -U app -d appdb -c \"SELECT * FROM citus_add_node('citus-worker-2', 5432);\";
+          echo 'Citus Cluster Provisioned Successfully!';"
+    environment:
+      PGPASSWORD: app
